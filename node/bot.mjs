@@ -1,411 +1,974 @@
-// Live prediction market trading bot starter for predicted-predictions-week-01 (Node 22+, stdlib only).
-// Runs on your own machine/server during the seven-day race window, tagging every order
-// with client_order_id "mf1.<commit8>.<n>" for repo-to-tape attribution.
-//
-// Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
-// and POST /v1/orders (with required asset_class="prediction" and time_in_force="gtc").
-// Prices come from Polymarket's public API, with no key, unless you set PRICE_FEED_URL,
-// REFERENCE_PRICES or REFERENCE_PRICE: predicted.gg sends no market prices. With no
-// TRADE_SYMBOLS the bot picks its own contracts from GET /v1/instruments, once a day.
-//
-// Required environment variables (never commit keys):
-//   PREDICTED_API_URL or CT_API_URL  Base URL of the predicted.gg API (default "https://api.predicted.gg")
-//   CT_API_KEY                       API key for your bound predicted.gg agent
-//   RACE_COMMIT8                     First 8 hex chars of your submitted git commit SHA
-// Optional environment variables:
-//   TRADE_SYMBOLS                    Comma-separated symbols (default: up to 8 open YES contracts, picked daily)
-//   PRICE_FEED_URL                   External JSON price endpoint (supports "{symbol}" placeholder)
-//   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
-//   REFERENCE_PRICE                  Single-symbol fallback reference price
-//   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.1", so eight contracts fit in cash)
-//   ONCE                             Set to "1" to run a single evaluation cycle and exit
+// Live trading bot for predicted-predictions-week-01 (make.fun).
+// Strategy: diversified near-certain favorite carry on prediction contracts only.
+// Node 22+ ES module, standard library only (node:fs / node:path / node:url plus
+// no third-party packages). Env: CT_API_KEY, RACE_COMMIT8 (required);
+// PREDICTED_API_URL, STATE_DIR, TICK_SEC, ONCE, DRY_RUN, RACE_END, EDGE_MIN_ASK,
+// EDGE_MIN_ASK_MAX, MAX_SPREAD, MIN_LIQUIDITY, MAX_EVENT_FRAC, MAX_EVENTS,
+// MAX_INVESTED_FRAC, FIRST_BUY_FRAC, TICKET_FRAC, MAX_ORDER_FRAC, STOP_LOSS_MARK,
+// MAX_DAILY_DD, DAILY_TARGET, NO_ENTRY_MIN, CLOSE_OUT_MIN, FLATTEN_AT_END.
 
-import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const COMMIT8_RE = /^[0-9a-f]{8}$/i;
 const ASSET_CLASS = 'prediction';
-const TIME_IN_FORCE = 'gtc';
-// What one contract is worth at a price of 1: a contract settles at $1 or $0.
-const UNIT_MULTIPLIER = 1;
-// Decimals a partial sell is rounded down to; a full close sends the exact quantity held.
-const QTY_DECIMALS = 2;
-// How far the fast average must sit from the slow one, as a fraction, before the bot acts.
-const SIGNAL_THRESHOLD = 0.004;
-// How the bot picks contracts when TRADE_SYMBOLS is not set.
-const PICKS = 8;
-const TRADED_SUFFIX = '_YES.POLYMARKET';
-const PICK_MIN_PRICE = 0.15;
-const PICK_MAX_PRICE = 0.85;
-const PICK_MAX_SPREAD = 0.05;
-// A contract picked on any day of the seven-day race ends after it.
-const MIN_DAYS_TO_END = 8;
-const DAY_MS = 86_400_000;
-// How many of Polymarket's most traded markets are searched for a contract, and how long until one not found is looked for again.
-const MARKETS_READ = 500;
-const LOOKUP_MS = 900_000;
+const COMMIT8_RE = /^[0-9a-f]{8}$/;
+const DEFAULT_RACE_END = '2027-01-02T23:47:00Z';
+const TEN_MIN_MS = 10 * 60 * 1000;
+const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000;
 
-function requiredEnv(names) {
-  for (const name of names) {
-    const val = process.env[name]?.trim();
-    if (val) return val;
+// Unbuffered logging: stdout is a file under systemd and block-buffered by default,
+// so every line goes through fs.writeSync(1, ...) immediately.
+function log(line) {
+  const text = `[${new Date().toISOString()}] ${line}\n`;
+  try {
+    fs.writeSync(1, text);
+  } catch {
+    try { process.stdout.write(text); } catch { /* nothing else to do */ }
   }
-  throw new Error(`Missing required environment variable: ${names.join(' or ')}`);
 }
 
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
-  const res = await fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(30_000),
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-      ...(init.headers ?? {}),
-    },
-  });
-  const body = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 400)}`);
-  }
-  return JSON.parse(body);
+function sleep(ms) {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
-async function fetchJson(url, init = {}) {
-  const res = await fetch(url, {
-    ...init,
-    headers: { accept: 'application/json', 'content-type': 'application/json' },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
-  return res.json();
+function envNum(name, dflt) {
+  const raw = process.env[name]?.trim();
+  if (raw === undefined || raw === '') return dflt;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : dflt;
 }
 
-function parseReferencePrices() {
-  const out = new Map();
-  const raw = process.env.REFERENCE_PRICES?.trim();
-  if (!raw) return out;
-  if (raw.startsWith('{')) {
-    const parsed = JSON.parse(raw);
-    for (const [k, v] of Object.entries(parsed)) {
-      const n = Number(v);
-      if (Number.isFinite(n) && n > 0) out.set(k.trim(), n);
-    }
-    return out;
-  }
-  for (const pair of raw.split(',')) {
-    const [sym, val] = pair.split('=');
-    const n = Number(val);
-    if (sym?.trim() && Number.isFinite(n) && n > 0) out.set(sym.trim(), n);
-  }
-  return out;
+function envInt(name, dflt) {
+  const n = envNum(name, dflt);
+  return Math.floor(n);
 }
 
-/** Your own price for `symbol`, from PRICE_FEED_URL, REFERENCE_PRICES or REFERENCE_PRICE. */
-async function ownPrice(state, symbol) {
-  if (state.priceFeedUrl) {
-    const doc = await fetchJson(state.priceFeedUrl.replaceAll('{symbol}', encodeURIComponent(symbol)));
-    const candidate = Number(doc?.[symbol] ?? doc?.mid ?? doc?.last ?? doc?.price ?? doc?.bid);
-    if (Number.isFinite(candidate) && candidate > 0) return candidate;
+function toNum(value, dflt = 0) {
+  if (value === null || value === undefined) return dflt;
+  if (typeof value === 'object') {
+    const inner = value.usd ?? value.value ?? value.amount ?? value.price;
+    return toNum(inner, dflt);
   }
-  return state.referencePrices.get(symbol) ?? state.referencePrice;
+  const n = Number(String(value).replace(/,/g, ''));
+  return Number.isFinite(n) ? n : dflt;
 }
 
-/**
- * predicted.gg's symbol for one side of a Polymarket market, made from the market's slug the way predicted.gg makes it:
- * its API does not send the token id Polymarket prices a contract by, so the bot finds the contract by this name.
- */
-function contractSymbol(slug, side, token) {
-  const suffix = `_${side}.POLYMARKET`;
-  let name = slug.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '');
-  const room = 64 - suffix.length;
-  if (name.length > room) {
-    const hash = createHash('sha256').update(`${name}:${token}`).digest('hex').slice(0, 8).toUpperCase();
-    name = `${name.slice(0, room - 9).replace(/_$/, '')}_${hash}`;
+function parseTimeMs(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (value > 1e12) return value;
+    if (value > 1e9) return value * 1000;
+    return value;
   }
-  return name + suffix;
+  const s = String(value).trim();
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (n > 1e12) return n;
+    if (n > 1e9) return n * 1000;
+    return n;
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
-/** Looks the symbols up among Polymarket's markets, the most traded of the last 24 hours first. */
-async function findContracts(symbols) {
-  const wanted = new Set(symbols);
-  const found = new Map();
-  // Gamma sends some lists as arrays and some as a string of JSON.
-  const list = (v) => (Array.isArray(v) ? v : JSON.parse(v || '[]'));
-  for (let offset = 0; offset < MARKETS_READ && found.size < wanted.size; offset += 100) {
-    const markets = await fetchJson(`https://gamma-api.polymarket.com/markets?active=true&closed=false&order=volume24hr&ascending=false&limit=100&offset=${offset}`);
-    for (const m of markets) {
-      const tokens = list(m.version === 'v2' ? m.positionIds : m.clobTokenIds);
-      if (!m.slug || tokens.length !== 2) continue;
-      for (const [i, side] of ['YES', 'NO'].entries()) {
-        const symbol = contractSymbol(m.slug, side, tokens[i]);
-        if (wanted.has(symbol)) found.set(symbol, { symbol, token: tokens[i], volume: Number(m.volume24hr) || 0, endsAt: Date.parse(m.endDate) });
-      }
-    }
-    if (markets.length < 100) break;
+// ---------------------------------------------------------------------------
+// Decimal-string helpers (BigInt-scaled, so comparisons/sums are exact for the
+// decimal strings the venue returns; no float rounding at decision boundaries).
+// ---------------------------------------------------------------------------
+
+function parseDecimalParts(value) {
+  if (value === null || value === undefined) return null;
+  let s = String(value).trim();
+  if (s === '') return null;
+  if (/[eE]/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n)) return null;
+    s = n.toFixed(12);
+    if (s.includes('.')) s = s.replace(/0+$/, '').replace(/\.$/, '');
   }
-  return found;
+  let sign = 1;
+  if (s.startsWith('+')) s = s.slice(1);
+  else if (s.startsWith('-')) { sign = -1; s = s.slice(1); }
+  if (!/^\d*(\.\d*)?$/.test(s) || s.replace('.', '') === '') return null;
+  const dot = s.indexOf('.');
+  const intPart = dot === -1 ? s : (s.slice(0, dot) || '0');
+  const fracPart = dot === -1 ? '' : s.slice(dot + 1);
+  return { sign, intPart, fracPart };
 }
 
-/** The best bid and ask of every token on Polymarket's order book, in one call; a token with one side missing is left out. */
-async function fetchBooks(tokens) {
-  const books = new Map();
-  if (tokens.length === 0) return books;
-  const docs = await fetchJson('https://clob.polymarket.com/books', { method: 'POST', body: JSON.stringify(tokens.map((t) => ({ token_id: t }))) });
-  for (const doc of docs) {
-    const bid = Math.max(...(doc.bids ?? []).map((l) => Number(l.price)));
-    const ask = Math.min(...(doc.asks ?? []).map((l) => Number(l.price)));
-    if (Number.isFinite(bid) && Number.isFinite(ask)) books.set(doc.asset_id, { bid, ask, mid: (bid + ask) / 2 });
-  }
-  return books;
+function scaledBigInt(parts, scale) {
+  const frac = parts.fracPart.length >= scale
+    ? parts.fracPart.slice(0, scale)
+    : parts.fracPart.padEnd(scale, '0');
+  const digits = (parts.intPart + frac).replace(/^0+(?=\d)/, '');
+  return BigInt(parts.sign) * BigInt(digits || '0');
 }
 
-/** The public price source: the middle of the best bid and ask on Polymarket's order book, in one call for every contract. */
-async function fetchPublicPrices(state, symbols) {
-  const unknown = symbols.filter((s) => !state.tokens.has(s));
-  if (unknown.length > 0 && Date.now() >= state.nextLookup) {
-    for (const [symbol, c] of await findContracts(unknown)) state.tokens.set(symbol, c.token);
-    state.nextLookup = Date.now() + LOOKUP_MS;
-  }
-  const known = symbols.filter((s) => state.tokens.has(s));
-  const books = await fetchBooks(known.map((s) => state.tokens.get(s)));
-  const prices = new Map();
-  for (const symbol of known) {
-    const book = books.get(state.tokens.get(symbol));
-    if (book) prices.set(symbol, book.mid);
-  }
-  return prices;
+function formatScaledDecimal(scaled, scale) {
+  const negative = scaled < 0n;
+  let digits = (negative ? -scaled : scaled).toString();
+  if (scale > 0) digits = digits.padStart(scale + 1, '0');
+  const intPart = scale > 0 ? digits.slice(0, digits.length - scale) : digits;
+  let fracPart = scale > 0 ? digits.slice(digits.length - scale) : '';
+  fracPart = fracPart.replace(/0+$/, '');
+  const body = fracPart ? `${intPart}.${fracPart}` : intPart;
+  if (body === '0') return '0';
+  return negative ? `-${body}` : body;
 }
 
-/** The contracts to trade: open YES contracts, the most traded first, priced in the middle range, with a tight book and an end after the race. */
-async function pickContracts(state) {
-  const listed = [];
-  let cursor = '';
-  do {
-    const page = await apiJson(state.baseUrl, state.apiKey, `/v1/instruments?asset_class=prediction&resolution_status=open&limit=500${cursor && `&cursor=${encodeURIComponent(cursor)}`}`);
-    for (const i of page.items) {
-      if (i.tradable && !i.close_only && i.symbol.endsWith(TRADED_SUFFIX)) listed.push(i.symbol);
-    }
-    cursor = page.has_more ? page.next_cursor : '';
-  } while (cursor);
-  if (listed.length === 0) return [];
-  const contracts = [...(await findContracts(listed)).values()]
-    .filter((c) => c.endsAt > Date.now() + MIN_DAYS_TO_END * DAY_MS)
-    .sort((a, b) => b.volume - a.volume);
-  const books = await fetchBooks(contracts.map((c) => c.token));
-  const picks = contracts
-    .filter(({ token }) => {
-      const book = books.get(token);
-      return book && book.mid >= PICK_MIN_PRICE && book.mid <= PICK_MAX_PRICE && book.ask - book.bid <= PICK_MAX_SPREAD;
-    })
-    .slice(0, PICKS);
-  for (const c of picks) state.tokens.set(c.symbol, c.token);
-  return picks.map((c) => c.symbol);
-}
-
-/** What to trade this cycle: TRADE_SYMBOLS when set, else the day's picks and every YES contract still held. */
-async function currentSymbols(state, positions) {
-  if (state.symbols.length > 0) return state.symbols;
-  if (Date.now() >= state.nextPick) {
-    try {
-      const picks = await pickContracts(state);
-      if (picks.length > 0) {
-        state.picks = picks;
-        state.nextPick = Date.now() + DAY_MS;
-        console.log(`[${new Date().toISOString()}] picked ${picks.length} contracts: ${picks.join(', ')}`);
-      } else {
-        console.warn(`[${new Date().toISOString()}] no open contract to pick yet; trying again next cycle`);
-      }
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] picking contracts failed, trying again next cycle: ${err.message}`);
-    }
+// Returns -1, 0 or 1. Falls back to Number comparison for unparseable input.
+function cmpDec(a, b) {
+  const pa = parseDecimalParts(a);
+  const pb = parseDecimalParts(b);
+  if (!pa || !pb) {
+    const na = toNum(a, 0);
+    const nb = toNum(b, 0);
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    return 0;
   }
-  const held = [...positions].filter(([symbol, pos]) => pos.qty > 0 && symbol.endsWith(TRADED_SUFFIX)).map(([symbol]) => symbol);
-  return [...new Set([...held, ...state.picks])];
-}
-
-/** Simple short-vs-long moving-average momentum signal with conservative risk sizing for MPPM(gamma=10); null until it has 12 prices. */
-function computeSignal(closes) {
-  if (closes.length < 12) return null;
-  const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
-  const fast = mean(closes.slice(-4));
-  const slow = mean(closes.slice(-12));
-  const diff = (fast - slow) / slow;
-  if (diff > SIGNAL_THRESHOLD) return 1;
-  if (diff < -SIGNAL_THRESHOLD) return -1;
+  const scale = Math.max(pa.fracPart.length, pb.fracPart.length);
+  const va = scaledBigInt(pa, scale);
+  const vb = scaledBigInt(pb, scale);
+  if (va < vb) return -1;
+  if (va > vb) return 1;
   return 0;
 }
 
-/** A quantity rounded down to QTY_DECIMALS, as the decimal string an order takes. */
-function floorQty(qty) {
-  const scale = 10 ** QTY_DECIMALS;
-  return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS);
+function addDec(a, b) {
+  const pa = parseDecimalParts(a);
+  const pb = parseDecimalParts(b);
+  if (!pa || !pb) return String(toNum(a) + toNum(b));
+  const scale = Math.max(pa.fracPart.length, pb.fracPart.length);
+  return formatScaledDecimal(scaledBigInt(pa, scale) + scaledBigInt(pb, scale), scale);
 }
 
-async function step(state) {
-  const [account, posList] = await Promise.all([
-    apiJson(state.baseUrl, state.apiKey, '/v1/account'),
-    apiJson(state.baseUrl, state.apiKey, '/v1/positions'),
-  ]);
-  const equity = Number(account.equity ?? 0);
-  if (!Number.isFinite(equity) || equity <= 0) {
-    throw new Error('Account equity unavailable or non-positive');
+function subDec(a, b) {
+  const pa = parseDecimalParts(a);
+  const pb = parseDecimalParts(b);
+  if (!pa || !pb) return String(toNum(a) - toNum(b));
+  const scale = Math.max(pa.fracPart.length, pb.fracPart.length);
+  return formatScaledDecimal(scaledBigInt(pa, scale) - scaledBigInt(pb, scale), scale);
+}
+
+function mulDec(a, b) {
+  const pa = parseDecimalParts(a);
+  const pb = parseDecimalParts(b);
+  if (!pa || !pb) return String(toNum(a) * toNum(b));
+  const scale = pa.fracPart.length + pb.fracPart.length;
+  return formatScaledDecimal(scaledBigInt(pa, pa.fracPart.length) * scaledBigInt(pb, pb.fracPart.length), scale);
+}
+
+function sumDec(values) {
+  let total = '0';
+  for (const v of values) {
+    if (v !== null && v !== undefined && String(v) !== '') total = addDec(total, String(v));
   }
-  const positions = new Map(
-    (posList.items ?? []).map((p) => [
-      String(p.symbol),
-      {
-        qty: Number(p.qty ?? 0),
-        qtyText: String(p.qty ?? '0'),
-      },
-    ]),
-  );
+  return total;
+}
 
-  const symbols = await currentSymbols(state, positions);
-  let publicPrices = null;
-  if (state.usePublicPrices) {
-    try {
-      publicPrices = await fetchPublicPrices(state, symbols);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] price source failed, cycle skipped: ${err.message}`);
-      return;
+// Truncate a quantity DOWN to the instrument qty_increment (never round up a sell
+// past what is held). Exact for decimal strings via BigInt scaling.
+function floorToIncrement(qty, increment) {
+  const pq = parseDecimalParts(qty);
+  const pi = parseDecimalParts(increment);
+  if (!pq || !pi) return String(qty ?? '0');
+  if (pi.sign < 0) return String(qty ?? '0');
+  const scale = Math.max(pq.fracPart.length, pi.fracPart.length);
+  const q = scaledBigInt(pq, scale);
+  const inc = scaledBigInt(pi, scale);
+  if (inc === 0n) return String(qty ?? '0');
+  if (q < 0n) return '0';
+  const floored = (q / inc) * inc;
+  return formatScaledDecimal(floored, scale);
+}
+
+function floorMoney(n) {
+  return Math.floor(n * 100 + 1e-9) / 100;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent state: <STATE_DIR>/state.json, mode 0600, atomic tmp+rename.
+// Holds seq (write-ahead), slug caches, last-buy-per-symbol, day-start equity.
+// ---------------------------------------------------------------------------
+
+function defaultPersistedState() {
+  return {
+    seq: 0,
+    slugCache: {},
+    slugBySymbol: {},
+    lastBuy: {},
+    dayKey: null,
+    dayStartEquity: null,
+    firstEquity: null,
+  };
+}
+
+function sanitizeState(raw) {
+  const state = defaultPersistedState();
+  if (!raw || typeof raw !== 'object') return state;
+  const seq = Math.floor(toNum(raw.seq, 0));
+  if (seq > 0) state.seq = seq;
+  if (raw.slugCache && typeof raw.slugCache === 'object') {
+    for (const [k, v] of Object.entries(raw.slugCache)) {
+      if (typeof v === 'string' && v) state.slugCache[String(k)] = v;
     }
   }
+  if (raw.slugBySymbol && typeof raw.slugBySymbol === 'object') {
+    for (const [k, v] of Object.entries(raw.slugBySymbol)) {
+      if (typeof v === 'string' && v) state.slugBySymbol[String(k)] = v;
+    }
+  }
+  if (raw.lastBuy && typeof raw.lastBuy === 'object') {
+    for (const [k, v] of Object.entries(raw.lastBuy)) {
+      if (v !== null && v !== undefined && String(v) !== '') state.lastBuy[String(k)] = String(v);
+    }
+  }
+  if (typeof raw.dayKey === 'string' && raw.dayKey) state.dayKey = raw.dayKey;
+  if (raw.dayStartEquity !== null && raw.dayStartEquity !== undefined) state.dayStartEquity = String(raw.dayStartEquity);
+  if (raw.firstEquity !== null && raw.firstEquity !== undefined) state.firstEquity = String(raw.firstEquity);
+  return state;
+}
 
-  for (const symbol of symbols) {
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    let price;
-    let why = 'no price';
+function loadState(stateDir) {
+  const stateFile = path.join(stateDir, 'state.json');
+  if (!fs.existsSync(stateFile)) return defaultPersistedState();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    return sanitizeState(parsed);
+  } catch (err) {
+    log(`warning: could not read state file ${stateFile} (${err.message}); starting from defaults, seq recovered from orders`);
+    return defaultPersistedState();
+  }
+}
+
+// Atomic write: write a temp file in the same directory, fsync-free rename over
+// state.json, then tighten permissions to 0600. Called BEFORE every POST (write-ahead).
+function saveState(cfg) {
+  const persist = {
+    seq: cfg.state.seq,
+    slugCache: cfg.state.slugCache,
+    slugBySymbol: cfg.state.slugBySymbol,
+    lastBuy: cfg.state.lastBuy,
+    dayKey: cfg.state.dayKey,
+    dayStartEquity: cfg.state.dayStartEquity,
+    firstEquity: cfg.state.firstEquity,
+  };
+  const tmp = path.join(cfg.stateDir, `state.json.tmp.${process.pid}.${Date.now()}`);
+  fs.writeFileSync(tmp, `${JSON.stringify(persist, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, cfg.stateFile);
+  try { fs.chmodSync(cfg.stateFile, 0o600); } catch { /* best effort */ }
+}
+
+function saveStateSafe(cfg, context) {
+  try {
+    saveState(cfg);
+  } catch (err) {
+    log(`warning: state save failed (${context}): ${err.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API client: 30s timeouts, 2 retries with small delay on 429/5xx/network.
+// A 4xx (including a refused POST /v1/orders) is never retried with the same id.
+// ---------------------------------------------------------------------------
+
+async function apiRequest(cfg, pth, opts = {}) {
+  const method = opts.method || 'GET';
+  const url = cfg.baseUrl.replace(/\/+$/, '') + pth;
+  const headers = { accept: 'application/json' };
+  if (opts.body !== undefined) headers['content-type'] = 'application/json';
+  if (opts.auth !== false && cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
+  const maxRetries = 2;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    let res;
     try {
-      price = publicPrices ? publicPrices.get(symbol) : await ownPrice(state, symbol);
-    } catch (err) {
-      why = `price feed failed (${err.message})`;
-    }
-    if (!price) {
-      console.warn(`[${new Date().toISOString()}] ${symbol} skipped this cycle: ${why}`);
-      continue;
-    }
-
-    // After three missed cycles the earlier prices are stale: the 12 are gathered again.
-    const last = state.history.get(symbol);
-    const hist = last && Date.now() - last.at <= 4 * state.pollSec * 1000 ? last.prices : [];
-    hist.push(price);
-    if (hist.length > 32) hist.shift();
-    state.history.set(symbol, { at: Date.now(), prices: hist });
-
-    const signal = computeSignal(hist);
-    if (signal === null) continue; // Just started: hold what is open until there is a signal.
-    const unitValue = price * UNIT_MULTIPLIER;
-    const currentValue = pos.qty * unitValue;
-    const targetNotional = signal > 0 ? equity * state.maxPosFrac : 0;
-    const deltaNotional = targetNotional - currentValue;
-    if (Math.abs(deltaNotional) < equity * 0.01) continue;
-
-    state.seq += 1;
-    const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
-    let orderRequest;
-    if (deltaNotional > 0) {
-      orderRequest = {
-        client_order_id: clientOrderId,
-        symbol,
-        asset_class: ASSET_CLASS,
-        side: 'buy',
-        type: 'market',
-        notional: deltaNotional.toFixed(2),
-        time_in_force: TIME_IN_FORCE,
-      };
-    } else {
-      const sellQty = targetNotional === 0 ? pos.qtyText : floorQty(Math.min(pos.qty, Math.abs(deltaNotional) / unitValue));
-      if (!(Number(sellQty) > 0)) continue;
-      orderRequest = {
-        client_order_id: clientOrderId,
-        symbol,
-        asset_class: ASSET_CLASS,
-        side: 'sell',
-        type: 'market',
-        qty: sellQty,
-        time_in_force: TIME_IN_FORCE,
-      };
-    }
-
-    let accepted;
-    try {
-      accepted = await apiJson(state.baseUrl, state.apiKey, '/v1/orders', {
-        method: 'POST',
-        body: JSON.stringify(orderRequest),
+      res = await fetch(url, {
+        method,
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        signal: AbortSignal.timeout(30000),
       });
     } catch (err) {
-      // Refused: the market is closed, say, or has left the list. The other symbols still get their turn.
-      console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`);
+      lastErr = err;
+      if (attempt < maxRetries) {
+        const delay = 1000 * (attempt + 1);
+        log(`api ${method} ${pth} failed (${err.message}); retry ${attempt + 1}/${maxRetries} in ${delay}ms`);
+        await sleep(delay);
+        continue;
+      }
+      throw err;
+    }
+    const text = await res.text().catch(() => '');
+    if (res.ok) {
+      if (!text) return {};
+      try { return JSON.parse(text); } catch { return { raw: text }; }
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
+      const delay = 1000 * (attempt + 1);
+      log(`api ${method} ${pth} -> HTTP ${res.status}; retry ${attempt + 1}/${maxRetries} in ${delay}ms`);
+      await sleep(delay);
       continue;
     }
-    const orderStatus = accepted.order?.status ?? 'accepted';
-    const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
-    const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
-    console.log(`[${new Date().toISOString()}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
+    throw new Error(`HTTP ${res.status} ${pth}: ${text.slice(0, 400)}`);
+  }
+  throw lastErr || new Error(`api ${method} ${pth} failed`);
+}
+
+// ---------------------------------------------------------------------------
+// Venue data fetching
+// ---------------------------------------------------------------------------
+
+async function fetchPositions(cfg) {
+  const data = await apiRequest(cfg, '/v1/positions');
+  const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+  const positions = new Map();
+  for (const p of items) {
+    const symbol = p?.symbol ? String(p.symbol) : '';
+    if (!symbol) continue;
+    const qtyStr = String(p.qty ?? p.quantity ?? '0');
+    const avgCostStr = (p.avg_cost ?? p.avgCost) != null ? String(p.avg_cost ?? p.avgCost) : null;
+    const markPriceStr = (p.mark_price ?? p.markPrice ?? p.price) != null
+      ? String(p.mark_price ?? p.markPrice ?? p.price) : null;
+    const marketValueStr = (p.market_value ?? p.marketValue) != null
+      ? String(p.market_value ?? p.marketValue) : null;
+    positions.set(symbol, {
+      symbol,
+      qtyStr,
+      qty: toNum(qtyStr),
+      avgCostStr,
+      avgCost: avgCostStr !== null ? toNum(avgCostStr) : 0,
+      markPriceStr,
+      markPrice: markPriceStr !== null ? toNum(markPriceStr) : 0,
+      marketValueStr,
+      marketValue: marketValueStr !== null ? toNum(marketValueStr) : toNum(qtyStr) * (markPriceStr !== null ? toNum(markPriceStr) : 0),
+      eventId: (p.event_id ?? p.eventId) != null ? String(p.event_id ?? p.eventId) : null,
+      outcomeSide: (p.outcome_side ?? p.outcomeSide ?? '') ? String(p.outcome_side ?? p.outcomeSide) : '',
+    });
+  }
+  return positions;
+}
+
+async function fetchInstruments(cfg) {
+  const items = [];
+  let cursor = null;
+  const seenCursors = new Set();
+  for (let page = 0; page < 20; page += 1) {
+    let pth = `/v1/instruments?asset_class=prediction&resolution_status=open&limit=500`;
+    if (cursor) pth += `&cursor=${encodeURIComponent(cursor)}`;
+    const data = await apiRequest(cfg, pth);
+    const arr = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+    for (const it of arr) items.push(it);
+    const next = data && !Array.isArray(data) && data.has_more ? (data.next_cursor ?? null) : null;
+    if (!next || seenCursors.has(String(next))) break;
+    seenCursors.add(String(next));
+    cursor = String(next);
+  }
+  // tradable && !close_only && resolution_status === "open" (the query already
+  // asks for open prediction instruments; filter again defensively, tolerating
+  // only exact-shape fields the venue documents).
+  return items.filter((inst) => {
+    if (!inst || typeof inst !== 'object' || !inst.symbol) return false;
+    const tradable = inst.tradable === true || inst.tradable === 'true';
+    const closeOnly = inst.close_only === true || inst.close_only === 'true';
+    if (!tradable || closeOnly) return false;
+    if (inst.resolution_status != null && String(inst.resolution_status) !== 'open') return false;
+    if (inst.asset_class != null && String(inst.asset_class) !== ASSET_CLASS) return false;
+    return true;
+  });
+}
+
+function instrumentEventKey(inst) {
+  const raw = inst.event_id ?? inst.eventId ?? null;
+  if (raw !== null && raw !== undefined && String(raw) !== '') return String(raw);
+  const fallback = inst.market_slug ?? inst.slug ?? inst.name ?? inst.symbol;
+  return String(fallback ?? inst.symbol);
+}
+
+function buildInstrumentMaps(instruments) {
+  const bySymbol = new Map();
+  const events = new Map(); // eventKey -> instruments[]
+  for (const inst of instruments) {
+    const symbol = String(inst.symbol);
+    bySymbol.set(symbol, inst);
+    const key = instrumentEventKey(inst);
+    if (!events.has(key)) events.set(key, []);
+    events.get(key).push(inst);
+  }
+  return { bySymbol, events };
+}
+
+// Scan /v1/orders?status=all for the largest mf1.<prefix>.<n> ever used (any
+// prefix), so a restart never reuses a client_order_id (venue refuses with 409).
+async function scanMaxSeq(cfg) {
+  let maxSeen = 0;
+  let cursor = null;
+  const seenCursors = new Set();
+  for (let page = 0; page < 10; page += 1) {
+    let pth = `/v1/orders?status=all&limit=200`;
+    if (cursor) pth += `&cursor=${encodeURIComponent(cursor)}`;
+    const data = await apiRequest(cfg, pth);
+    const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+    for (const order of items) {
+      const cid = order?.client_order_id ? String(order.client_order_id) : '';
+      const m = cid.match(/^mf1\.[^.]+\.(\d+)$/);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxSeen) maxSeen = n;
+      }
+    }
+    const next = data && !Array.isArray(data) && data.has_more ? (data.next_cursor ?? null) : null;
+    if (!next || seenCursors.has(String(next))) break;
+    seenCursors.add(String(next));
+    cursor = String(next);
+  }
+  return maxSeen;
+}
+
+// Map an event to its asset slug: cached forever (persisted), else search
+// GET /v1/assets?class=prediction&q=<first 4-5 words of the instrument name>
+// and match on the returned symbols intersecting this event's instruments.
+async function resolveSlug(cfg, eventKey, insts) {
+  const cached = cfg.state.slugCache[eventKey];
+  if (cached) return cached;
+  for (const inst of insts) {
+    const bySym = cfg.state.slugBySymbol[String(inst.symbol)];
+    if (bySym) {
+      cfg.state.slugCache[eventKey] = bySym;
+      return bySym;
+    }
+  }
+  const lastMiss = cfg.slugMissAt.get(eventKey) || 0;
+  if (Date.now() - lastMiss < TEN_MIN_MS) return null;
+
+  const nameSource = String(insts[0]?.name ?? insts[0]?.event_name ?? insts[0]?.symbol ?? eventKey);
+  const words = nameSource.split(/\s+/).filter(Boolean);
+  const queries = [];
+  const q5 = words.slice(0, 5).join(' ');
+  const q4 = words.slice(0, 4).join(' ');
+  if (q5) queries.push(q5);
+  if (q4 && q4 !== q5) queries.push(q4);
+  const wanted = new Set(insts.map((i) => String(i.symbol)));
+
+  for (const q of queries) {
+    let data;
+    try {
+      data = await apiRequest(cfg, `/v1/assets?class=prediction&q=${encodeURIComponent(q)}&limit=20`);
+    } catch (err) {
+      log(`slug search failed event=${eventKey} q="${q}": ${err.message}`);
+      continue;
+    }
+    const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+    for (const item of items) {
+      const slug = item?.slug ? String(item.slug) : '';
+      if (!slug) continue;
+      const syms = Array.isArray(item.symbols)
+        ? item.symbols.map((s) => String(typeof s === 'object' && s !== null ? (s.symbol ?? '') : s))
+        : [];
+      if (syms.some((s) => wanted.has(s))) {
+        cfg.state.slugCache[eventKey] = slug;
+        for (const s of syms) if (wanted.has(s)) cfg.state.slugBySymbol[s] = slug;
+        saveStateSafe(cfg, 'slug resolved');
+        return slug;
+      }
+    }
+  }
+  cfg.slugMissAt.set(eventKey, Date.now());
+  return null;
+}
+
+// YES-side oracle quote. No auth needed (works with or without the key).
+async function fetchMarket(cfg, slug) {
+  const data = await apiRequest(cfg, `/v1/assets/prediction/${encodeURIComponent(slug)}/market`, { auth: false });
+  if (!data || typeof data !== 'object') return null;
+  const bidRaw = data.bid ?? data.yes_bid ?? data.yesBid;
+  const askRaw = data.ask ?? data.yes_ask ?? data.yesAsk;
+  if (bidRaw == null || askRaw == null) return null;
+  return {
+    yesBidStr: String(bidRaw),
+    yesAskStr: String(askRaw),
+    yesBid: toNum(bidRaw),
+    yesAsk: toNum(askRaw),
+    liquidity: toNum(data.liquidity ?? data.liquidity_usd ?? 0),
+    endsAtMs: parseTimeMs(data.ends_at ?? data.endsAt ?? data.end_date ?? data.endDate),
+    asOfMs: parseTimeMs(data.as_of ?? data.asOf ?? data.timestamp),
+  };
+}
+
+// Per-contract bid/ask from the YES quote: YES as-is; NO is the complement
+// (bid = 1 - yesAsk, ask = 1 - yesBid), computed with exact decimal subtraction.
+function contractQuote(inst, market) {
+  const symbol = String(inst.symbol);
+  let sideRaw = String(inst.outcome_side ?? inst.outcomeSide ?? inst.side ?? '').toLowerCase();
+  let side = null;
+  if (sideRaw === 'yes' || sideRaw === 'y') side = 'yes';
+  else if (sideRaw === 'no' || sideRaw === 'n') side = 'no';
+  else if (/_YES(\.|$)/i.test(symbol)) side = 'yes';
+  else if (/_NO(\.|$)/i.test(symbol)) side = 'no';
+  if (!side) return null;
+  let bidStr;
+  let askStr;
+  if (side === 'yes') {
+    bidStr = market.yesBidStr;
+    askStr = market.yesAskStr;
+  } else {
+    bidStr = subDec('1', market.yesAskStr);
+    askStr = subDec('1', market.yesBidStr);
+  }
+  if (!parseDecimalParts(bidStr) || !parseDecimalParts(askStr)) return null;
+  return {
+    side,
+    symbol,
+    bidStr,
+    askStr,
+    bid: toNum(bidStr),
+    ask: toNum(askStr),
+    spreadStr: subDec(askStr, bidStr),
+    inst,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Order placement. Every real order: fresh seq incremented and persisted
+// (write-ahead) BEFORE the POST; a rejected order still burns its seq.
+// DRY_RUN=1 only logs (candidate id shown, seq not persisted/burned) and never POSTs.
+// asset_class is ALWAYS "prediction" — out-of-class fills must stay zero.
+// ---------------------------------------------------------------------------
+
+async function placeOrder(cfg, spec) {
+  const sizeDesc = spec.notionalStr ? `notional=$${spec.notionalStr}` : `qty=${spec.qtyStr}`;
+  if (cfg.dryRun) {
+    cfg.drySeq = (cfg.drySeq ?? cfg.state.seq) + 1;
+    const clientOrderId = 'mf1.' + cfg.commit8 + '.' + cfg.drySeq;
+    log(`dry-run would ${spec.side} ${sizeDesc} ${spec.symbol} client_order_id=${clientOrderId} type=market position_effect=${spec.positionEffect} (${spec.note || 'order'})`);
+    return { ok: true, dry: true, client_order_id: clientOrderId };
+  }
+  cfg.state.seq += 1;
+  const clientOrderId = 'mf1.' + cfg.commit8 + '.' + cfg.state.seq;
+  try {
+    saveState(cfg); // write-ahead: seq is durable before the order hits the venue
+  } catch (err) {
+    log(`state persist failed before order for ${spec.symbol}; order aborted: ${err.message}`);
+    return { ok: false, error: err.message, client_order_id: clientOrderId };
+  }
+  const body = {
+    client_order_id: clientOrderId,
+    symbol: spec.symbol,
+    asset_class: ASSET_CLASS,
+    side: spec.side,
+    type: 'market',
+    time_in_force: 'gtc',
+    position_effect: spec.positionEffect,
+  };
+  if (spec.notionalStr) body.notional = spec.notionalStr;
+  if (spec.qtyStr) body.qty = spec.qtyStr;
+  try {
+    const resp = await apiRequest(cfg, '/v1/orders', { method: 'POST', body });
+    const orderId = resp?.receipt?.order_id ?? resp?.order?.id ?? '';
+    const status = resp?.order?.status ?? resp?.receipt?.status ?? 'accepted';
+    log(`order accepted ${spec.side} ${sizeDesc} ${spec.symbol} client_order_id=${clientOrderId} order_id=${orderId} status=${status} (${spec.note || 'order'})`);
+    return { ok: true, client_order_id: clientOrderId, response: resp };
+  } catch (err) {
+    // 4xx: dropped, never retried with the same id (apiRequest does not retry
+    // 4xx). 429/5xx/network were already retried inside apiRequest with this id.
+    log(`order failed ${spec.side} ${sizeDesc} ${spec.symbol} client_order_id=${clientOrderId}: ${err.message}`);
+    return { ok: false, error: err.message, client_order_id: clientOrderId };
   }
 }
 
-async function main() {
-  const baseUrl = process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg';
-  const apiKey = requiredEnv(['CT_API_KEY']);
-  const commit8 = requiredEnv(['RACE_COMMIT8']).toLowerCase();
+// ---------------------------------------------------------------------------
+// One strategy cycle. Throws only on account/positions/instruments failure
+// (caught by main as "cycle error: ..."); per-event/per-order failures are
+// logged and skipped so one bad contract never kills the cycle.
+// ---------------------------------------------------------------------------
+
+async function cycle(cfg) {
+  const nowMs = Date.now();
+  const account = await apiRequest(cfg, '/v1/account');
+  const equityStr = String(account?.equity ?? account?.cash ?? '0');
+  const equity = toNum(equityStr);
+  if (!(equity > 0)) throw new Error('Account equity unavailable or non-positive');
+  const cash = account?.cash != null ? toNum(account.cash) : equity;
+
+  // Day-start / first-equity bookkeeping (persisted) + daily brakes/floors.
+  const todayKey = new Date(nowMs).toISOString().slice(0, 10);
+  let stateChanged = false;
+  if (cfg.state.firstEquity === null) { cfg.state.firstEquity = equityStr; stateChanged = true; }
+  if (cfg.state.dayKey !== todayKey || cfg.state.dayStartEquity === null) {
+    cfg.state.dayKey = todayKey;
+    cfg.state.dayStartEquity = equityStr;
+    stateChanged = true;
+  }
+  if (stateChanged) saveStateSafe(cfg, 'day-start equity');
+  const dayStartStr = cfg.state.dayStartEquity || equityStr;
+  const ddThresholdStr = mulDec(dayStartStr, subDec('1', cfg.maxDailyDdStr));
+  const profitLockThresholdStr = mulDec(dayStartStr, addDec('1', cfg.dailyTargetStr));
+  const drawdownBrake = cmpDec(equityStr, ddThresholdStr) <= 0; // rest of UTC day: exits only
+  const profitLock = cmpDec(equityStr, profitLockThresholdStr) >= 0; // rest of UTC day: exits only
+  const capitalFloor = cfg.state.firstEquity !== null
+    && cmpDec(equityStr, mulDec(cfg.state.firstEquity, '0.5')) < 0;
+  const noEntryWindow = nowMs >= cfg.raceEndMs - cfg.noEntryMin * 60000;
+  const canEnter = !drawdownBrake && !profitLock && !capitalFloor && !noEntryWindow;
+
+  const positions = await fetchPositions(cfg);
+  cfg.positionsBySymbol = positions;
+
+  const instruments = await fetchInstruments(cfg);
+  const { bySymbol: instBySymbol, events } = buildInstrumentMaps(instruments);
+  cfg.instBySymbol = instBySymbol;
+  cfg.eventMeta = new Map();
+  for (const [eventKey, insts] of events) {
+    cfg.eventMeta.set(eventKey, {
+      eventId: eventKey,
+      name: String(insts[0]?.name ?? ''),
+      symbols: insts.map((i) => String(i.symbol)),
+    });
+  }
+
+  const eventKeyForPosition = (pos) => {
+    if (pos.eventId) return pos.eventId;
+    const inst = instBySymbol.get(pos.symbol);
+    return inst ? instrumentEventKey(inst) : pos.symbol;
+  };
+
+  // Quotes for every open event (YES bid/ask + liquidity from the market oracle).
+  const quotesByEvent = new Map();
+  let quotesSeen = 0;
+  for (const [eventKey, insts] of events) {
+    const slug = await resolveSlug(cfg, eventKey, insts);
+    if (!slug) continue;
+    let market = null;
+    try {
+      market = await fetchMarket(cfg, slug);
+    } catch (err) {
+      log(`market quote failed event=${eventKey} slug=${slug}: ${err.message}`);
+      continue;
+    }
+    if (!market) continue;
+    quotesByEvent.set(eventKey, market);
+    quotesSeen += 1;
+  }
+
+  // ---- Exits: disaster stop (and optional flatten at the end).--------------
+  let investedNum = 0;
+  const eventValueByEvent = new Map();
+  for (const pos of positions.values()) {
+    if (!(pos.qty > 0)) continue;
+    investedNum += pos.marketValue;
+    const key = eventKeyForPosition(pos);
+    eventValueByEvent.set(key, (eventValueByEvent.get(key) || 0) + pos.marketValue);
+  }
+
+  const flattenNow = cfg.flattenAtEnd && nowMs >= cfg.raceEndMs - cfg.closeOutMin * 60000;
+  const soldSymbols = new Set();
+  const soldEvents = new Set();
+  let ordersPlaced = 0;
+  let exitsAttempted = 0;
+
+  for (const pos of positions.values()) {
+    if (!(pos.qty > 0)) continue;
+    const inst = instBySymbol.get(pos.symbol);
+    const eventKey = eventKeyForPosition(pos);
+    let contractBidStr = null;
+    const market = quotesByEvent.get(eventKey);
+    if (market && inst) {
+      const q = contractQuote(inst, market);
+      if (q) contractBidStr = q.bidStr;
+    }
+    const reasons = [];
+    if (pos.avgCostStr !== null && pos.markPriceStr !== null
+      && cmpDec(pos.markPriceStr, mulDec(cfg.stopLossMarkStr, pos.avgCostStr)) < 0) {
+      reasons.push(`mark ${pos.markPriceStr} < STOP_LOSS_MARK*avg_cost ${mulDec(cfg.stopLossMarkStr, pos.avgCostStr)}`);
+    }
+    if (contractBidStr !== null && cmpDec(contractBidStr, cfg.stopLossMarkStr) < 0) {
+      reasons.push(`contract bid ${contractBidStr} < STOP_LOSS_MARK ${cfg.stopLossMarkStr}`);
+    }
+    if (flattenNow) reasons.push('flatten at end');
+    if (reasons.length === 0) continue; // hold to settlement otherwise
+
+    let qtyIncrementStr = inst?.qty_increment != null ? String(inst.qty_increment) : null;
+    if (!qtyIncrementStr) {
+      try {
+        const single = await apiRequest(cfg, `/v1/instruments/${encodeURIComponent(pos.symbol)}`);
+        const obj = single?.instrument && typeof single.instrument === 'object' ? single.instrument : single;
+        if (obj?.qty_increment != null) qtyIncrementStr = String(obj.qty_increment);
+      } catch { /* fall back to 0.01 below */ }
+    }
+    if (!qtyIncrementStr) qtyIncrementStr = '0.01';
+    const sellQtyStr = floorToIncrement(pos.qtyStr, qtyIncrementStr);
+    if (!(toNum(sellQtyStr) > 0) || cmpDec(sellQtyStr, '0') <= 0) {
+      log(`disaster stop skipped for ${pos.symbol}: floored sell qty is zero (held ${pos.qtyStr}, increment ${qtyIncrementStr})`);
+      continue;
+    }
+    exitsAttempted += 1;
+    const res = await placeOrder(cfg, {
+      symbol: pos.symbol,
+      side: 'sell',
+      qtyStr: sellQtyStr,
+      positionEffect: 'close',
+      note: `disaster stop: ${reasons.join('; ')}`,
+    });
+    if (res.ok) {
+      ordersPlaced += 1;
+      soldSymbols.add(pos.symbol);
+      soldEvents.add(eventKey);
+      investedNum -= pos.marketValue;
+      eventValueByEvent.set(eventKey, Math.max(0, (eventValueByEvent.get(eventKey) || 0) - pos.marketValue));
+    }
+  }
+
+  if (!canEnter) {
+    const why = drawdownBrake ? 'daily drawdown brake' : profitLock ? 'daily profit lock'
+      : capitalFloor ? 'capital floor' : 'no-entry window before race end';
+    log(`tick equity=${equityStr} cash=${cash} positions=${positions.size} invested=${investedNum.toFixed(2)} quotes=${quotesSeen} ordersPlaced=${ordersPlaced} entriesBlocked=${why} dayStart=${dayStartStr}`);
+    return { ok: true };
+  }
+
+  // ---- Entries: favourite side per event. ----------------------------------
+  const heldEvents = new Set();
+  for (const pos of positions.values()) {
+    if (pos.qty > 0 && !soldSymbols.has(pos.symbol)) heldEvents.add(eventKeyForPosition(pos));
+  }
+
+  const candidates = [];
+  for (const [eventKey, insts] of events) {
+    if (soldEvents.has(eventKey)) continue;
+    const market = quotesByEvent.get(eventKey);
+    if (!market) continue;
+    let favourite = null;
+    for (const inst of insts) {
+      const q = contractQuote(inst, market);
+      if (!q) continue;
+      if (cmpDec(q.askStr, cfg.edgeMinAskStr) >= 0 && cmpDec(q.askStr, cfg.edgeMaxAskStr) <= 0) {
+        favourite = q;
+        break;
+      }
+    }
+    if (!favourite) continue;
+    if (cmpDec(favourite.spreadStr, cfg.maxSpreadStr) > 0) continue;
+    if (market.liquidity < cfg.minLiquidity) continue;
+    if (market.asOfMs !== null && Number.isFinite(market.asOfMs) && nowMs - market.asOfMs > TEN_MIN_MS) continue; // stale quote
+    const endsSoon = market.endsAtMs !== null && Number.isFinite(market.endsAtMs)
+      && market.endsAtMs >= nowMs && market.endsAtMs <= nowMs + TEN_DAYS_MS;
+    candidates.push({ eventKey, favourite, market, endsSoon });
+  }
+  // Prefer events resolving within 10 days, then best edge (lowest favourite
+  // ask), then deepest liquidity. Far-dated open events are still allowed.
+  candidates.sort((a, b) => {
+    if (a.endsSoon !== b.endsSoon) return a.endsSoon ? -1 : 1;
+    if (a.favourite.ask !== b.favourite.ask) return a.favourite.ask - b.favourite.ask;
+    return b.market.liquidity - a.market.liquidity;
+  });
+
+  let entriesAttempted = 0;
+  for (const cand of candidates) {
+    const { eventKey, favourite, market } = cand;
+    const symbol = favourite.symbol;
+    const alreadyHeldEvent = heldEvents.has(eventKey);
+    if (!alreadyHeldEvent && heldEvents.size >= cfg.maxEvents) continue;
+
+    const existing = positions.get(symbol);
+    const existingQty = existing && !soldSymbols.has(symbol) ? existing.qty : 0;
+    if (alreadyHeldEvent && !(existingQty > 0)) continue; // held event, other side: do not flip
+
+    const eventValue = eventValueByEvent.get(eventKey) || 0;
+    const eventRoom = equity * cfg.maxEventFrac - eventValue;
+    const investedRoom = equity * cfg.maxInvestedFrac - investedNum;
+    const orderCap = equity * cfg.maxOrderFrac;
+    if (!(eventRoom > 0) || !(investedRoom > 0) || !(orderCap > 0)) continue;
+
+    const isFirstEntry = !alreadyHeldEvent;
+    if (!isFirstEntry) {
+      const lastBuyStr = (existing && existing.avgCostStr !== null && toNum(existing.avgCostStr) > 0)
+        ? existing.avgCostStr
+        : (cfg.state.lastBuy[symbol] || null);
+      if (lastBuyStr && cmpDec(favourite.askStr, addDec(lastBuyStr, '0.005')) > 0) continue; // do not chase
+    }
+
+    const desired = equity * (isFirstEntry ? cfg.firstBuyFrac : cfg.ticketFrac);
+    let notional = Math.min(desired, eventRoom, investedRoom, orderCap);
+    notional = floorMoney(notional);
+    const minQty = toNum(favourite.inst.min_qty ?? favourite.inst.minQty, 5) || 5;
+    const minNotional = favourite.ask * minQty;
+    if (!(notional > 0) || notional < minNotional - 1e-9) continue;
+
+    entriesAttempted += 1;
+    const prevLastBuy = cfg.state.lastBuy[symbol] || null;
+    cfg.state.lastBuy[symbol] = favourite.askStr; // persisted write-ahead on a real order
+    const res = await placeOrder(cfg, {
+      symbol,
+      side: 'buy',
+      notionalStr: notional.toFixed(2),
+      positionEffect: 'open',
+      note: isFirstEntry ? 'first buy favourite carry' : 'top-up favourite carry',
+    });
+    if (res.ok) {
+      ordersPlaced += 1;
+      heldEvents.add(eventKey);
+      investedNum += notional;
+      eventValueByEvent.set(eventKey, eventValue + notional);
+      void market;
+    } else if (!cfg.dryRun) {
+      // Rejected buy burned its seq; do not keep a phantom last-buy marker.
+      if (prevLastBuy === null) delete cfg.state.lastBuy[symbol];
+      else cfg.state.lastBuy[symbol] = prevLastBuy;
+      saveStateSafe(cfg, 'revert lastBuy after rejected buy');
+    }
+  }
+
+  saveStateSafe(cfg, 'end of cycle');
+  log(`tick equity=${equityStr} cash=${cash} positions=${positions.size} invested=${investedNum.toFixed(2)} quotes=${quotesSeen} candidates=${candidates.length} entriesAttempted=${entriesAttempted} exitsAttempted=${exitsAttempted} ordersPlaced=${ordersPlaced} dayStart=${dayStartStr} canEnter=true`);
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Startup + main loop
+// ---------------------------------------------------------------------------
+
+function buildConfig() {
+  const apiKey = process.env.CT_API_KEY?.trim() || '';
+  if (!apiKey) throw new Error('Missing required environment variable: CT_API_KEY');
+  const commit8 = (process.env.RACE_COMMIT8?.trim() || '').toLowerCase();
   if (!COMMIT8_RE.test(commit8)) {
     throw new Error('RACE_COMMIT8 must be exactly 8 hex characters from your submitted commit SHA');
   }
-  const symbols = (process.env.TRADE_SYMBOLS ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const pollSec = Math.max(10, Number(process.env.POLL_INTERVAL_SEC) || 60);
-  const maxPosFrac = Math.min(0.25, Math.max(0.01, Number(process.env.MAX_POSITION_FRAC ?? '0.1')));
-  const priceFeedUrl = process.env.PRICE_FEED_URL?.trim() || '';
-  const referencePrices = parseReferencePrices();
-  const refSingle = Number(process.env.REFERENCE_PRICE ?? '');
-  const referencePrice = Number.isFinite(refSingle) && refSingle > 0 ? refSingle : null;
-  // Whatever you set wins: the public source is read only when none of the three is there.
-  const usePublicPrices = !priceFeedUrl && !process.env.REFERENCE_PRICES?.trim() && referencePrice === null;
-  const runOnce = process.env.ONCE === '1';
+  const baseUrl = (process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg');
+  const home = process.env.HOME?.trim() || '.';
+  const stateDirRaw = process.env.STATE_DIR?.trim()
+    || path.join(home, '.local', 'state', 'tideglass-prediction');
+  const stateDir = path.resolve(stateDirRaw);
+  const raceEndRaw = process.env.RACE_END?.trim() || DEFAULT_RACE_END;
+  const raceEndMs = Date.parse(raceEndRaw);
+  if (!Number.isFinite(raceEndMs)) throw new Error(`RACE_END is not a valid timestamp: ${raceEndRaw}`);
 
-  const state = {
-    baseUrl,
+  const edgeMaxRaw = process.env.EDGE_MIN_ASK_MAX?.trim() || process.env.EDGE_MAX_ASK?.trim() || '';
+  const edgeMinAsk = envNum('EDGE_MIN_ASK', 0.92);
+  const edgeMaxAsk = edgeMaxRaw ? Number(edgeMaxRaw) : 0.99;
+
+  return {
     apiKey,
     commit8,
-    symbols,
-    pollSec,
-    maxPosFrac,
-    usePublicPrices,
-    priceFeedUrl,
-    referencePrices,
-    referencePrice,
-    // Starts at the clock, so a restarted bot never reuses a client_order_id (predicted.gg refuses a reused one).
-    seq: Math.floor(Date.now() / 1000),
-    history: new Map(),
-    // The day's picks, when TRADE_SYMBOLS is not set, and the Polymarket token of every contract found so far.
-    picks: [],
-    nextPick: 0,
-    tokens: new Map(),
-    nextLookup: 0,
+    baseUrl,
+    stateDir,
+    stateFile: path.join(stateDir, 'state.json'),
+    state: null, // loaded in main
+    dryRun: process.env.DRY_RUN === '1' || process.env.DRY_RUN === 'true',
+    once: process.env.ONCE === '1' || process.env.ONCE === 'true',
+    tickSec: Math.max(15, envInt('TICK_SEC', 120)),
+    raceEndMs,
+    raceEndRaw,
+    edgeMinAskStr: String(Number.isFinite(edgeMinAsk) ? edgeMinAsk : 0.92),
+    edgeMaxAskStr: String(Number.isFinite(edgeMaxAsk) ? edgeMaxAsk : 0.99),
+    maxSpreadStr: String(envNum('MAX_SPREAD', 0.02)),
+    minLiquidity: envNum('MIN_LIQUIDITY', 5000),
+    maxEventFrac: envNum('MAX_EVENT_FRAC', 0.05),
+    maxEvents: Math.max(1, envInt('MAX_EVENTS', 24)),
+    maxInvestedFrac: envNum('MAX_INVESTED_FRAC', 0.85),
+    firstBuyFrac: envNum('FIRST_BUY_FRAC', 0.02),
+    ticketFrac: envNum('TICKET_FRAC', 0.005),
+    // Hard venue rule is 25% per order; stay at or below 24% of equity per order.
+    maxOrderFrac: Math.min(0.24, Math.max(0.001, envNum('MAX_ORDER_FRAC', 0.24))),
+    stopLossMarkStr: String(envNum('STOP_LOSS_MARK', 0.85)),
+    maxDailyDdStr: String(envNum('MAX_DAILY_DD', 0.006)),
+    dailyTargetStr: String(envNum('DAILY_TARGET', 0.01)),
+    noEntryMin: envNum('NO_ENTRY_MIN', 30),
+    closeOutMin: envNum('CLOSE_OUT_MIN', 10),
+    flattenAtEnd: process.env.FLATTEN_AT_END === '1',
+    // runtime (not persisted)
+    drySeq: 0,
+    slugMissAt: new Map(),
+    positionsBySymbol: new Map(),
+    instBySymbol: new Map(),
+    eventMeta: new Map(),
   };
-  console.log(`Starting predicted-predictions-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',') || 'picked daily'}, commit8=${commit8}, maxPosFrac=${maxPosFrac})`);
-
-  while (true) {
-    try {
-      await step(state);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] cycle error: ${err.message}`);
-    }
-    if (runOnce) break;
-    await new Promise((r) => setTimeout(r, pollSec * 1000));
-  }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error(err.message);
-    process.exit(1);
-  });
+async function main() {
+  const cfg = buildConfig();
+  fs.mkdirSync(cfg.stateDir, { recursive: true });
+  cfg.state = loadState(cfg.stateDir);
+  cfg.drySeq = cfg.state.seq;
+
+  log(`starting predicted-predictions-week-01 bot commit8=${cfg.commit8} asset_class=${ASSET_CLASS} tickSec=${cfg.tickSec} once=${cfg.once} dryRun=${cfg.dryRun} raceEnd=${cfg.raceEndRaw} stateDir=${cfg.stateDir} seqLoaded=${cfg.state.seq}`);
+
+  if (Date.now() >= cfg.raceEndMs) {
+    log('race window ended');
+    return 0;
+  }
+
+  // Recover seq: max(state.seq, maxSeenInOrders, 100) so a restart never reuses an id.
+  let maxSeen = 0;
+  try {
+    maxSeen = await scanMaxSeq(cfg);
+  } catch (err) {
+    log(`warning: order seq scan failed (${err.message}); continuing with persisted seq`);
+  }
+  cfg.state.seq = Math.max(Math.floor(toNum(cfg.state.seq, 0)) || 0, maxSeen, 100);
+  cfg.drySeq = cfg.state.seq;
+  saveStateSafe(cfg, 'startup seq recovery');
+  log(`seq recovered: state.seq=${cfg.state.seq} maxSeenInOrders=${maxSeen}`);
+
+  // Recover positions by symbol (avg_cost / qty / mark_price from the venue).
+  try {
+    const positions = await fetchPositions(cfg);
+    cfg.positionsBySymbol = positions;
+    log(`recovered ${positions.size} positions`);
+    for (const pos of positions.values()) {
+      if (pos.qty > 0) log(`held ${pos.symbol} qty=${pos.qtyStr} avg_cost=${pos.avgCostStr ?? '?'} mark_price=${pos.markPriceStr ?? '?'}`);
+    }
+  } catch (err) {
+    log(`warning: position recovery failed (${err.message}); continuing with empty local positions`);
+  }
+
+  // Rebuild event meta from the instrument list.
+  try {
+    const instruments = await fetchInstruments(cfg);
+    const { bySymbol, events } = buildInstrumentMaps(instruments);
+    cfg.instBySymbol = bySymbol;
+    cfg.eventMeta = new Map();
+    for (const [eventKey, insts] of events) {
+      cfg.eventMeta.set(eventKey, {
+        eventId: eventKey,
+        name: String(insts[0]?.name ?? ''),
+        symbols: insts.map((i) => String(i.symbol)),
+      });
+    }
+    log(`recovered ${instruments.length} open instruments across ${events.size} events`);
+  } catch (err) {
+    log(`warning: instrument recovery failed (${err.message}); first cycle will retry`);
+  }
+
+  while (true) {
+    if (Date.now() >= cfg.raceEndMs) {
+      log('race window ended');
+      break;
+    }
+    try {
+      await cycle(cfg);
+    } catch (err) {
+      log(`cycle error: ${err.message || String(err)}`);
+    }
+    if (cfg.once) break;
+    const nowAfter = Date.now();
+    if (nowAfter >= cfg.raceEndMs) {
+      log('race window ended');
+      break;
+    }
+    let sleepMs = cfg.tickSec * 1000;
+    const untilEnd = cfg.raceEndMs - nowAfter;
+    if (untilEnd > 0 && untilEnd < sleepMs) sleepMs = untilEnd;
+    await sleep(sleepMs);
+  }
+  return 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main()
+    .then((code) => { process.exit(typeof code === 'number' ? code : 0); })
+    .catch((err) => {
+      log(`fatal: ${err.message || String(err)}`);
+      process.exit(1);
+    });
 }
