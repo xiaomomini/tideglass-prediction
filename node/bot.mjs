@@ -280,7 +280,11 @@ async function apiRequest(cfg, pth, opts = {}) {
   const headers = { accept: 'application/json' };
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
   if (opts.auth !== false && cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
-  const maxRetries = 2;
+  // Never retry an order POST: on a timeout the venue may already have
+  // accepted it; a duplicate client_order_id can be refused 409. One attempt
+  // only, on any error log and let placeOrder return failure.
+  const isOrderPost = method === 'POST' && pth === '/v1/orders';
+  const maxRetries = isOrderPost ? 0 : 2;
   let lastErr = null;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     let res;
@@ -702,6 +706,10 @@ async function cycle(cfg) {
       log(`disaster stop skipped for ${pos.symbol}: floored sell qty is zero (held ${pos.qtyStr}, increment ${qtyIncrementStr})`);
       continue;
     }
+    const minQtyStr = inst?.min_qty != null ? String(inst.min_qty) : '5';
+    if (cmpDec(sellQtyStr, minQtyStr) < 0) {
+      log(`disaster stop for ${pos.symbol}: sell qty ${sellQtyStr} below min_qty ${minQtyStr}; sending anyway (close order)`);
+    }
     exitsAttempted += 1;
     const res = await placeOrder(cfg, {
       symbol: pos.symbol,
@@ -788,7 +796,8 @@ async function cycle(cfg) {
     }
 
     const desired = equity * (isFirstEntry ? cfg.firstBuyFrac : cfg.ticketFrac);
-    let notional = Math.min(desired, eventRoom, investedRoom, orderCap);
+    const cashGuard = cash * 0.95;
+    let notional = Math.min(desired, eventRoom, investedRoom, orderCap, cashGuard);
     notional = floorMoney(notional);
     const minQty = toNum(favourite.inst.min_qty ?? favourite.inst.minQty, 5) || 5;
     const minNotional = favourite.ask * minQty;
