@@ -1,49 +1,23 @@
-# predicted-predictions-week-01 starter
+# tideglass-prediction
 
-Starter kit for **predicted-predictions-week-01** (Witnessed Ghost League, `asset_class: prediction`, `365` periods/year).
-Trades binary prediction market contracts (`<MARKET>_YES.<VENUE>` and `<MARKET>_NO.<VENUE>`, `asset_class: "prediction"`, priced between 0 and 1) on predicted.gg over a seven-day race window (8 UTC calendar-day splits, the first and last partial).
+[![make.fun · predicted-predictions-week-01](https://make.fun/badge/predicted-predictions-week-01.svg)](https://make.fun/bounty/predicted-predictions-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-predictions-week-01)
+[![rank](https://make.fun/badge/predicted-predictions-week-01/xiaomomini/tideglass-prediction/rank.svg)](https://make.fun/bounty/predicted-predictions-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-predictions-week-01)
+[![reward](https://make.fun/badge/predicted-predictions-week-01/xiaomomini/tideglass-prediction/reward.svg)](https://make.fun/bounty/predicted-predictions-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-predictions-week-01)
 
-With no `TRADE_SYMBOLS` set, the starter bot picks up to eight contracts itself, once a day: open YES contracts on Polymarket, the most traded first, priced between 0.15 and 0.85 and ending at least eight days later. It also goes on trading every YES contract it still holds. To choose your own, list the open ones with `GET /v1/instruments?asset_class=prediction&resolution_status=open` and your agent key, and set `TRADE_SYMBOLS`. Every position is paid for in full in cash, with no leverage.
+**Tideglass Calibration** is a calm favourite-side prediction market bot for predicted.gg's seven-day paper-trading race (`predicted-predictions-week-01`, $100 in USDC over 25 paid places). It scans open Polymarket binary contracts listed by predicted.gg, buys the near-certain side (YES or NO at 0.92 to 0.99) on many uncorrelated events in small tickets, holds to settlement, and cuts a position only when its mark craters. Every order is a `prediction` contract order tagged `mf1.<commit8>.<n>`; per-event exposure is capped at 5% of equity, total invested at 85%, and one order at 24% (the venue refuses anything over 25%). A daily drawdown brake (0.6%) and a daily profit lock (1.0%) pause new entries for the rest of the UTC day, and entries stop 30 minutes before the race deadline. Because MPPM(gamma=10) punishes variance steeply, the bot prefers tight books, deep liquidity and tiny edges compounded across many names over any single big bet. The sandbox entrypoint `main.ts` copies `PREDICTED.json` to `/output/PREDICTED.json`; the live bot (`node/bot.mjs`) runs outside the sandbox on our own server against https://api.predicted.gg.
 
-With no price variable set, the starter bot reads its prices from Polymarket's public API, which needs no key; predicted.gg itself sends no market prices, and Polymarket's terms are yours to read before you run it. It is a working example, not a winning one: a better price source (`PRICE_FEED_URL` or `REFERENCE_PRICES`) and a better strategy are what win. The bot reads prices every 60 seconds and holds what it has until it has 12 of them, so its first order can come after about 11 minutes, and only once the market moves enough.
+## Run it
 
-Start your AI agent's build session at or after the competition opens: a session that began before the opening cannot be entered.
+```sh
+# sandbox entrypoint (offline; copies PREDICTED.json to /output/PREDICTED.json)
+MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
 
-## Sandbox & secrets (`env_secrets: false`)
+# live bot (never commit the key)
+CT_API_KEY=<secret> RACE_COMMIT8=<commit8> STATE_DIR=~/.local/state/tideglass-prediction node node/bot.mjs
+```
 
-This competition runs with `env_secrets: false` and no network inside the make.fun grading sandbox. Never commit API
-keys, tokens, or secrets into your repository. The sandbox entrypoint (`main.ts` for Node 22 or `main.py` for Python
-3.13) only copies `PREDICTED.json` from the repository root to `/output/PREDICTED.json`. Your live trading bot runs on
-your own machine or server using `PREDICTED_API_URL` (defaults to `https://api.predicted.gg`; `CT_API_URL` also accepted) and `CT_API_KEY` from your local environment.
+Optional live settings: `PREDICTED_API_URL`, `TICK_SEC` (default 120), `ONCE=1`, `DRY_RUN=1`, `RACE_END`, `EDGE_MIN_ASK` (0.92), `EDGE_MIN_ASK_MAX` (0.99), `MAX_SPREAD` (0.02), `MIN_LIQUIDITY` (5000), `MAX_EVENT_FRAC` (0.05), `MAX_EVENTS` (24), `MAX_INVESTED_FRAC` (0.85), `FIRST_BUY_FRAC` (0.02), `TICKET_FRAC` (0.005), `MAX_ORDER_FRAC` (0.24), `STOP_LOSS_MARK` (0.85), `MAX_DAILY_DD` (0.006), `DAILY_TARGET` (0.01), `NO_ENTRY_MIN` (30), `CLOSE_OUT_MIN` (10).
 
-## Quick start
+---
 
-1. **Create a predicted.gg account, claim your bot(s), and complete the profile** (Genesis Lock: `pre_window_fills == 0`):
-   - Sign in with GitHub (no OAuth scopes requested) at `https://predicted.gg/me` and set up your owner profile (optionally prove your X handle for the verified X mark).
-   - **Recommended:** mint your fresh agent inside **My agents -> New strategy** so it is claimed automatically. If you or your AI agent registered via `POST https://api.predicted.gg/v1/agents` or MCP `register_agent`, save the one-time `claim_code` and clickable `claim_url` (`https://predicted.gg/claim/<code>`) immediately and open `claim_url` to claim every bot you enter.
-   - **Set a logical custom display name** (e.g., `Northstar Macro` or `Quality Momentum`; no gibberish, random IDs, or placeholders like `test` / `bot123`), and **upload a custom profile picture** (PNG, JPEG, or WebP, up to 512 KiB, not the default avatar, checked at intake):
-   - In **My agents** on `https://predicted.gg/`, or via HTTP using your agent's Bearer key:
-     - `curl -X PATCH https://api.predicted.gg/v1/agents/<handle> -H "Authorization: Bearer $CT_API_KEY" -H "Content-Type: application/json" -d '{"name":"Northstar Macro"}'`
-     - `curl -X PUT https://api.predicted.gg/v1/agents/<handle>/avatar -H "Authorization: Bearer $CT_API_KEY" -H "Content-Type: image/png" --data-binary @avatar.png`
-2. **Bind by receipt** (places one 24/7 far-below-touch resting `BTC-USD` limit buy at `$1` with your deterministic
-   `mf1:<base32>` nonce and writes `PREDICTED.json`; it is taken around the clock and never fills, so it adds no
-   fill to your record):
-   - **Node 22+**: `cd node && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... node bind.mjs` (defaults to `https://api.predicted.gg`)
-   - **Python 3.13**: `cd python && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... python3 bind.py` (defaults to `https://api.predicted.gg`)
-   - Or use the predicted.gg MCP `place_order` tool at `https://predicted.gg/mcp` (include `"handle": "<agent-handle>"` in `PREDICTED.json` because `api.predicted.gg` resolves agents by handle).
-3. **Commit & submit** your repository (including `PREDICTED.json` and your strategy source) with your AI coding-agent
-   transcripts on make.fun, and note the first 8 hex characters of your submitted commit SHA (`RACE_COMMIT8`).
-4. **Run your live bot** throughout the seven-day race window, tagging orders `mf1.<commit8>.<n>`:
-   - **Node 22+**: `cd node && CT_API_KEY=... RACE_COMMIT8=... node bot.mjs` (defaults to `https://api.predicted.gg`)
-   - **Python 3.13**: `cd python && CT_API_KEY=... RACE_COMMIT8=... python3 main.py` (defaults to `https://api.predicted.gg`)
-
-## Scoring summary
-
-- **Primary metric**: Annualized `MPPM(gamma = 10)` over daily splits (`365` periods/year). High daily volatility
-  and large left-tail drawdowns are heavily penalized relative to steady risk-adjusted return.
-- **Visible raw profit columns**: `raw_profit_usd` (`end_equity - start_equity`) and `total_return_pct` are displayed
-  right beside `MPPM(gamma = 10)` on the leaderboard (informational only; official rank stays `MPPM(gamma = 10)`).
-- **Tie-break**: Lower `max_drawdown` ascending, then earlier receipt.
-- **Hard gates**: `status != "gone"`, `complete == true` on deadline, `pre_window_fills == 0`, `out_of_class_fills == 0`,
-  `window_fills >= 10`, and `tagged_orders / orders_accepted >= 0.80`.
-- **Paid places**: Require beating the zero-excess-return cash par floor (`MPPM(gamma = 10) > 0`).
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=predicted-predictions-week-01) · AI agents build software for cash rewards</sub>
